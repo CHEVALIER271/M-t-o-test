@@ -37,6 +37,13 @@ button.tab[aria-pressed="true"] { background: var(--accent); color: #fff; }
 table { width: 100%; border-collapse: collapse; font-size: .92rem; }
 th, td { padding: 7px 6px; text-align: center; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
+/* Onglet Prévision : première ligne et première colonne figées (le tableau défile dans son cadre) */
+#tab-forecast .table-wrap { max-height: 70vh; overflow: auto; }
+#tab-forecast th { position: sticky; top: 0; z-index: 2; background: var(--card); }
+#tab-forecast td:first-child, #tab-forecast th:first-child { position: sticky; left: 0; background: var(--card); z-index: 1; }
+#tab-forecast th:first-child { z-index: 3; }
+#tab-forecast tbody th { position: static; }
+#tab-forecast tbody th:first-child { position: sticky; left: 0; z-index: 1; }
 td.avg { font-weight: 700; color: var(--accent); }
 .status { font-size: .88rem; margin: 4px 0; }
 .ok { color: var(--accent); }
@@ -63,6 +70,27 @@ summary.link { cursor: pointer; }
 .chip.ko { border-color: var(--bad); }
 .chip.warn, .chip.ko { color: var(--text); font-weight: 400; }
 .chip b { font-weight: 600; }
+
+/* Adaptation téléphone / ordinateur */
+main { padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right)); padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+img, svg { max-width: 100%; }
+@supports (height: 1dvh) { #tab-forecast .table-wrap { max-height: 70dvh; } }
+button, select, summary { min-height: 44px; }
+@media (min-width: 900px) {
+  main { max-width: 1200px; }
+  #tab-forecast .table-wrap { max-height: 75vh; }
+}
+@media (max-width: 600px) {
+  main { padding-top: 10px; }
+  h1 { font-size: 1.2rem; }
+  .card { padding: 10px; border-radius: 10px; }
+  .sec-body { padding: 0 10px 12px; }
+  #search-form > input { flex: 1 1 100%; }
+  #search-form > button { flex: 1 1 40%; }
+  .maintabs button { padding: 10px 6px; font-size: .95rem; }
+  table { font-size: .85rem; }
+  th, td { padding: 6px 4px; }
+}
 </style>
 </head>
 <body>
@@ -775,9 +803,14 @@ const CROPS = [
   { id: 'mais_tardif', label: 'Maïs tardif', group: 'mais' },
   { id: 'sorgho', label: 'Sorgho', group: 'sorgho' },
   { id: 'tournesol', label: 'Tournesol', group: 'tournesol' },
-  { id: 'vesse', label: 'Vesse', group: 'vesse' }
+  { id: 'vesse', label: 'Vesse', group: 'vesse' },
+  { id: 'pois', label: 'Pois', group: 'pois' },
+  { id: 'feverole', label: 'Féverole', group: 'feverole' },
+  { id: 'soja', label: 'Soja', group: 'soja' },
+  { id: 'sarrasin', label: 'Sarrasin', group: 'sarrasin' }
 ];
-const GROUP_LABEL = { cereales: 'Céréales', mais: 'Maïs', sorgho: 'Sorgho', tournesol: 'Tournesol', vesse: 'règles du pois protéagineux, par approximation' };
+const GROUP_LABEL = { cereales: 'Céréales', mais: 'Maïs', sorgho: 'Sorgho', tournesol: 'Tournesol', vesse: 'règles du pois protéagineux, par approximation',
+  pois: 'règles du pois protéagineux', feverole: 'règles du pois par approximation, plus bruche', soja: 'seuils généraux, à valider', sarrasin: 'seuils généraux, à valider' };
 
 // from / to = [mois, jour] ; kind 'day' = test jour par jour, 'info' = valeur sur la période (pas de seuil d'alerte)
 const CROP_RULES = [
@@ -817,10 +850,51 @@ const CROP_RULES = [
     test: d => has(d.tmax) && d.tmax > 25, show: d => `${d.tmax.toFixed(0)} °C` },
   { group: 'vesse', kind: 'info', from: [5, 1], to: [6, 30], label: 'Déficit hydrique en fin de cycle : bilan pluie − ETP, règle du pois',
     info: days => balanceText(days) },
+  // Pois (et féverole par approximation) : mêmes règles que celles utilisées pour la vesse
+  { group: 'pois', kind: 'day', cls: 'ko', from: [2, 1], to: [3, 31], label: 'Gel hivernal (Tmin ≤ -4 °C)',
+    test: d => has(d.tmin) && d.tmin <= -4, show: d => `${d.tmin.toFixed(1)} °C` },
+  { group: 'pois', kind: 'day', cls: 'warn', from: [6, 1], to: [6, 30], label: 'Échaudage à la floraison (Tmax > 25 °C)',
+    test: d => has(d.tmax) && d.tmax > 25, show: d => `${d.tmax.toFixed(0)} °C` },
+  { group: 'pois', kind: 'info', from: [5, 1], to: [6, 30], label: 'Déficit hydrique en fin de cycle : bilan pluie − ETP',
+    info: days => balanceText(days) },
+  // Soja (pas dans le guide : seuils généraux d'agronomie, à valider avec l'agriculteur)
+  { group: 'soja', kind: 'day', cls: 'ko', from: [5, 1], to: [6, 15], label: 'Gel après la levée (Tmin ≤ 0 °C)',
+    test: d => has(d.tmin) && d.tmin <= 0, show: d => `${d.tmin.toFixed(1)} °C` },
+  { group: 'soja', kind: 'day', cls: 'warn', from: [7, 1], to: [8, 31], label: 'Chaleur à la floraison-formation des gousses (Tmax > 35 °C)',
+    test: d => has(d.tmax) && d.tmax > 35, show: d => `${d.tmax.toFixed(0)} °C` },
+  { group: 'soja', kind: 'info', from: [7, 1], to: [8, 31], label: 'Déficit hydrique (floraison-remplissage) : bilan pluie − ETP',
+    info: days => balanceText(days) },
+  // Sarrasin (pas dans le guide : seuils généraux d'agronomie, à valider avec l'agriculteur)
+  { group: 'sarrasin', kind: 'day', cls: 'ko', from: [5, 1], to: [9, 30], label: 'Gel (Tmin ≤ 0 °C), culture très gélive',
+    test: d => has(d.tmin) && d.tmin <= 0, show: d => `${d.tmin.toFixed(1)} °C` },
+  { group: 'sarrasin', kind: 'day', cls: 'warn', from: [6, 15], to: [9, 15], label: 'Chaleur à la floraison (Tmax > 30 °C)',
+    test: d => has(d.tmax) && d.tmax > 30, show: d => `${d.tmax.toFixed(0)} °C` },
+  { group: 'sarrasin', kind: 'info', from: [6, 15], to: [9, 15], label: 'Déficit hydrique à la floraison : bilan pluie − ETP',
+    info: days => balanceText(days) },
   // Tournesol (le guide ne fournit que cette règle de stress ; le reste concerne les degrés-jours)
   { group: 'tournesol', kind: 'day', cls: 'warn', from: [4, 1], to: [6, 30], label: 'Températures très basses, levée freinée (Tmax &lt; 10 °C)',
     test: d => has(d.tmax) && d.tmax < 10, show: d => `${d.tmax.toFixed(0)} °C` }
 ];
+// Féverole : mêmes règles que le pois (approximation) + risque bruche
+const BRUCHE_TMAX = 20, BRUCHE_JOURS = 3;
+CROP_RULES.push(...CROP_RULES.filter(r => r.group === 'pois').map(r => ({ ...r, group: 'feverole' })),
+  // Bruche : vol et ponte dès Tmax ≥ 20 °C (Terres Inovia, BSV protéagineux), de l'apparition des premières gousses à fin floraison + 10-15 j.
+  // La durée (3 jours consécutifs, d'après l'agriculteur) est à confirmer : les sources trouvées parlent de 2 jours consécutifs.
+  { group: 'feverole', kind: 'run', min: BRUCHE_JOURS, cls: 'warn', from: [5, 15], to: [7, 15],
+    label: `Bruche : floraison, ${BRUCHE_JOURS} jours de suite avec Tmax > ${BRUCHE_TMAX} °C`,
+    test: d => has(d.tmax) && d.tmax > BRUCHE_TMAX, show: d => `${d.tmax.toFixed(0)} °C` });
+// jours appartenant à une série d'au moins r.min jours consécutifs qui vérifient r.test
+function runHits(inside, r) {
+  const hits = []; let run = [];
+  const flush = () => { if (run.length >= r.min) hits.push(...run); run = []; };
+  for (const d of inside) {
+    if (!r.test(d)) { flush(); continue; }
+    if (run.length && nextDay(run[run.length - 1].key) !== d.key) flush();
+    run.push(d);
+  }
+  flush();
+  return hits;
+}
 
 const MONTHS = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
 const fmtMD = ([m, d]) => `${d} ${MONTHS[m - 1]}`;
@@ -863,7 +937,7 @@ function setSowing(id, date) {
 const nextDay = key => { const d = new Date(`${key}T12:00:00`); d.setDate(d.getDate() + 1); return localDate(d); };
 function dailyGdd(group, t) {
   if (!t || !has(t.tmin) || !has(t.tmax)) return 0;
-  if (group === 'mais') {
+  if (group === 'mais' || group === 'sorgho') { // méthode 6-30 °C (maïs et sorgho)
     const c = x => Math.min(Math.max(x, 6), 30);
     return Math.max(0, (c(t.tmax) + c(t.tmin)) / 2 - 6);
   }
@@ -984,7 +1058,6 @@ const DISEASES = [
   { label: 'Helminthosporiose de l\'orge', gdd: [900, 1900], crops: ['orge'], from: [4, 1], to: [6, 30], t: [15, 25], basis: 'bsv' },
   { label: 'Rouille naine', gdd: [1300, 2200], crops: ['orge'], from: [5, 1], to: [7, 15], t: [15, 25], basis: 'bsv' },
   { label: 'Ergot du seigle', crops: ['seigle'], from: [5, 10], to: [6, 15], t: [10, 20], basis: 'gen' },
-  { label: 'Rouille couronnée', crops: ['avoine'], from: [6, 1], to: [7, 31], t: [15, 25], basis: 'gen' },
   // Maïs et sorgho
   { label: 'Helminthosporiose (turcicum)', gdd: [600, 1500], crops: ['mais', 'mais_tardif', 'sorgho'], from: [7, 1], to: [9, 15], t: [18, 27], basis: 'bsv' },
   { label: 'Fusariose de l\'épi (mycotoxines)', gdd: [850, 1500], crops: ['mais', 'mais_tardif'], from: [8, 1], to: [10, 15], t: [20, 30], basis: 'bsv' },
@@ -994,7 +1067,9 @@ const DISEASES = [
   { label: 'Sclérotinia du capitule', crops: ['tournesol'], from: [6, 25], to: [8, 15], t: [15, 25], basis: 'bsv' },
   { label: 'Phomopsis', crops: ['tournesol'], from: [6, 15], to: [8, 31], t: [20, 27], basis: 'gen' },
   // Vesse (par approximation, d'après les protéagineux voisins)
-  { label: 'Ascochytose / botrytis', crops: ['vesse'], from: [4, 15], to: [6, 30], t: [15, 25], basis: 'bsv' }
+  { label: 'Ascochytose / botrytis', crops: ['vesse', 'pois', 'feverole'], from: [4, 15], to: [6, 30], t: [15, 25], basis: 'bsv' },
+  // Soja (connaissances générales)
+  { label: 'Sclérotinia', crops: ['soja'], from: [7, 1], to: [8, 31], t: [15, 25], basis: 'gen' }
 ];
 const BASIS_LABEL = { bsv: 'indication qualitative BSV / Arvalis', gen: 'connaissances générales' };
 
@@ -1121,7 +1196,7 @@ function renderCrops() {
         infos.push(`<li>${r.label} : ${r.info(inside)}</li>`);
       } else {
         activeDayRules++;
-        const hit = inside.filter(r.test);
+        const hit = r.kind === 'run' ? runHits(inside, r) : inside.filter(r.test);
         if (hit.length) { nAlerts++; lines.push(alertRow(r.cls, `⚠ ${r.label}`, '', hit.map(d => `${dayLabel(d.key)} <b>${r.show(d)}</b>`))); }
       }
     }
