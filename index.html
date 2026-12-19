@@ -173,8 +173,14 @@ button, select, summary { min-height: 44px; }
   <details class="sec" id="sec-crops">
     <summary><span>🌾 Mes cultures</span><span class="badge" id="badge-crops"></span></summary>
     <div class="sec-body">
+      <details id="parcels">
+        <summary class="muted link">Mes parcelles : <span id="parcels-summary"></span></summary>
+        <div id="parcels-list" style="margin-top:8px"></div>
+        <button type="button" id="parcel-add" class="secondary" style="margin-top:8px">+ Ajouter une parcelle</button>
+        <p class="muted">Les parcelles sont enregistrées sur cet appareil uniquement.</p>
+      </details>
       <details>
-        <summary class="muted link">Cultures suivies : <span id="crops-summary"></span> (modifier)</summary>
+        <summary class="muted link">Cultures suivies : <span id="crops-summary"></span></summary>
         <div class="row" id="crops-boxes" style="margin-top:8px"></div>
         <div id="crops-sowing" style="margin-top:8px"></div>
       </details>
@@ -198,8 +204,21 @@ button, select, summary { min-height: 44px; }
   </details>
 
   <details class="sec" id="sec-water">
-    <summary><span>💧 Bilan hydrique (pluie − ETP)</span><span class="badge" id="badge-water"></span></summary>
+    <summary><span>💧 Eau du sol et bilan hydrique</span><span class="badge" id="badge-water"></span></summary>
     <div class="sec-body">
+      <h3 class="src-title">Eau restante dans le sol <small class="muted">(estimation)</small></h3>
+      <div class="row">
+        <label class="muted" for="soil-depth">Sol argileux, profondeur :</label>
+        <select id="soil-depth" style="flex:0 1 260px"></select>
+      </div>
+      <div id="soil-water" class="status" style="margin-top:6px"></div>
+      <details style="margin-top:6px">
+        <summary class="muted link">Évolution jour par jour</summary>
+        <div class="table-wrap" id="soil-days" style="margin-top:8px"></div>
+      </details>
+      <p class="muted" id="soil-hint"></p>
+
+      <h3 class="src-title">Bilan pluie − ETP sur 7 jours</h3>
       <div class="table-wrap" id="agro-table"></div>
       <p class="muted" id="agro-hint"></p>
       <details style="margin-top:6px">
@@ -730,10 +749,6 @@ function renderAgro() {
       `<td class="${total < 0 ? 'warn' : 'ok'}">${total > 0 ? '+' : ''}${total.toFixed(1)} mm</td></tr>`);
   }
   tableEl.innerHTML = tableHtml(['Jour', 'Pluie', 'ETP', 'Bilan (pluie − ETP)'], rows);
-  const wb = document.getElementById('badge-water');
-  if (nb) { const t = cumP - cumE; wb.textContent = `${t > 0 ? '+' : ''}${t.toFixed(0)} mm / ${nb} j`; wb.className = 'badge ' + (t < 0 ? 'warn' : 'ok'); }
-  else { wb.textContent = ''; wb.className = 'badge'; }
-
   // Détail par source : mêmes seuils que les alertes, appliqués à chaque source séparément
   const cell = (v, unit, digits, level) =>
     `<td${level ? ` class="${level}"` : ''}>${withUnit(v, unit, digits)}</td>`;
@@ -758,6 +773,156 @@ function renderAgro() {
     'Un bilan négatif signifie que le sol perd plus d\'eau qu\'il n\'en reçoit. Seuils inspirés de Climadiag Agriculture, à valider avec l\'agriculteur.';
 }
 
+/* ---------- Eau restante dans le sol (réservoir) ----------
+   Chaque jour : réserve = réserve de la veille + pluie − eau consommée, bornée entre 0 et la réserve utile (le surplus s'écoule).
+   Eau consommée = ETP × coefficient de culture (Kc), freinée quand la réserve passe sous la moitié.
+   Kc : ordres de grandeur d'après la méthode FAO-56, à valider. Sans parcelle ou sans date de semis, Kc = 1.
+   Réserve utile : sol argileux sans cailloux, environ 1,9 mm par cm (ordres de grandeur, à valider avec l'agriculteur).
+   Pluie passée, par ordre de priorité : pluviomètre saisi, moyenne des stations Météo-France proches, modèle Open-Meteo. */
+const SOIL_KEY = 'meteo.soilDepth';
+const SOILS = { peu: { label: 'peu profond (≈ 30 cm)', ru: 57 }, moyen: { label: 'moyen (≈ 60 cm)', ru: 115 }, profond: { label: 'profond (≈ 90 cm)', ru: 170 } };
+const SOIL_WARN = 0.5, SOIL_STRESS = 1 / 3, SOIL_PAST_DAYS = 92;
+const soilDepth = () => SOILS[storage.get(SOIL_KEY)] ? storage.get(SOIL_KEY) : 'peu';
+
+// kc = [début, pleine végétation, fin]. Stades : en °C.j (céréales, maïs) ou en jours après semis [fin début, fin croissance, fin pleine végétation, maturité].
+const KC = {
+  cereales: { kc: [0.7, 1.15, 0.3], gdd: [400, 1000, 1800, 2300] },
+  mais: { kc: [0.3, 1.2, 0.35], gdd: [200, 850, 1400, 1700] },
+  sorgho: { kc: [0.3, 1.05, 0.55], days: [20, 55, 100, 130] },
+  tournesol: { kc: [0.35, 1.1, 0.35], days: [25, 60, 105, 130] },
+  pois: { kc: [0.5, 1.15, 0.3], days: [20, 50, 85, 100], winter: [120, 180, 230, 260] },
+  soja: { kc: [0.4, 1.15, 0.5], days: [20, 50, 110, 135] },
+  sarrasin: { kc: [0.35, 1, 0.4], days: [20, 45, 70, 85] }
+};
+KC.vesse = KC.feverole = KC.pois;
+const BARE_KC = 0.3; // sol nu ou chaumes : avant le semis et après la maturité
+
+// Coefficient et stade d'une parcelle un jour donné
+function cropKc(group, sow, key, id) {
+  if (!group || !sow) return { kc: 1, stage: 'date de semis inconnue' };
+  if (key < sow) return { kc: BARE_KC, stage: 'pas encore semé' };
+  const t = KC[group];
+  let x, limits;
+  if (t.gdd) {
+    x = gddAt(group, sow, key); limits = t.gdd;
+    if (x == null) return { kc: 1, stage: 'stade inconnu' };
+    x /= lateScale(id);
+  } else {
+    x = Math.round((new Date(key + 'T12:00:00') - new Date(sow + 'T12:00:00')) / 86400000);
+    limits = t.winter && Number(sow.slice(5, 7)) >= 9 ? t.winter : t.days; // semis d'automne : cycle long
+  }
+  const [a, b, c, d] = limits, [ini, mid, end] = t.kc;
+  if (x < a) return { kc: ini, stage: 'début de cycle' };
+  if (x < b) return { kc: ini + (mid - ini) * (x - a) / (b - a), stage: 'en croissance' };
+  if (x < c) return { kc: mid, stage: 'pleine végétation' };
+  if (x < d) return { kc: mid + (end - mid) * (x - c) / (d - c), stage: 'maturation' };
+  return { kc: BARE_KC, stage: 'maturité passée' };
+}
+
+// Réservoir jour après jour, en partant plein
+function runSoil(ru, days, group, sow, id) {
+  let stock = ru;
+  return days.map(x => {
+    const { kc, stage } = cropKc(group, sow, x.key, id);
+    const known = has(x.mm) && has(x.et0); // jour incomplet : réserve inchangée
+    if (known) {
+      const used = x.et0 * kc * Math.min(1, stock / (ru * SOIL_WARN));
+      stock = Math.min(ru, Math.max(0, stock + x.mm - used));
+    }
+    return { ...x, stock, ratio: stock / ru, known, stage };
+  });
+}
+
+async function loadSoilSeries(loc) {
+  state.soilPast = null; state.soilError = null;
+  renderSoil();
+  try {
+    const d = await getJson(`https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}` +
+      `&daily=precipitation_sum,et0_fao_evapotranspiration&past_days=${SOIL_PAST_DAYS}&forecast_days=1&timezone=auto`);
+    if (state.loc !== loc) return; // le lieu a changé entre-temps
+    state.soilPast = d.daily.time.map((t, i) => ({ key: t, precip: d.daily.precipitation_sum[i], et0: d.daily.et0_fao_evapotranspiration[i] }));
+  } catch (err) {
+    state.soilError = err.message;
+  }
+  renderSoil();
+}
+
+function pastRainFor(key, stations, log, model) {
+  if (log[key] != null) return { mm: log[key], from: 'mon pluviomètre' };
+  const st = mean(stations.map(s => s.days[ymd(key)] ?? null));
+  if (st != null) return { mm: st, from: 'stations' };
+  return { mm: model, from: 'modèle' };
+}
+
+function renderSoil() {
+  const el = document.getElementById('soil-water');
+  const daysEl = document.getElementById('soil-days');
+  const hintEl = document.getElementById('soil-hint');
+  const badge = document.getElementById('badge-water');
+  state.waterAlerts = 0;
+  daysEl.innerHTML = ''; hintEl.textContent = ''; badge.textContent = ''; badge.className = 'badge';
+  if (!state.loc || !state.ok || !state.ok.length) { el.innerHTML = ''; return; }
+  if (!state.soilPast) {
+    el.innerHTML = state.soilError ? `<span class="ko">Estimation indisponible (${state.soilError})</span>` : '<span class="muted">Calcul en cours…</span>';
+    updateAgroBadge();
+    return;
+  }
+
+  const P = window.PLUIE_STATIONS;
+  const stations = (P?.stations ?? []).map(s => ({ ...s, d: distKm(state.loc, s) }))
+    .filter(s => s.d <= STATION_RADIUS_KM).sort((a, b) => a.d - b.d).slice(0, STATIONS_SHOWN);
+  const log = getRainLog();
+  const today = localDate(new Date());
+  const past = state.soilPast.filter(x => x.key < today).map(x => ({ key: x.key, et0: x.et0, ...pastRainFor(x.key, stations, log, x.precip) }));
+  const future = [];
+  for (const k of nextDayKeys()) {
+    const vals = dayValues(k);
+    if (!vals.length) continue;
+    const v = averageValues(vals, dayIdx(k));
+    future.push({ key: k, et0: v.et0, mm: log[k] ?? v.precip, from: log[k] != null ? 'mon pluviomètre' : 'prévision' });
+  }
+
+  const level = r => r < SOIL_STRESS ? 'ko' : r < SOIL_WARN ? 'warn' : 'ok';
+  const pct = r => `${Math.round(r * 100)} %`;
+  if (!past.length || !future.length) { el.innerHTML = '<span class="muted">Pas assez de données pour estimer.</span>'; updateAgroBadge(); return; }
+
+  const parcels = usedParcels();
+  const targets = parcels.length ? parcels.map(p => ({ name: p.name || 'sans nom', crop: CROPS.find(c => c.id === p.crop), sow: p.sow, depth: p.depth }))
+    : [{ name: '', crop: null, sow: '', depth: soilDepth() }];
+  const results = targets.map(t => {
+    const ru = (SOILS[t.depth] ?? SOILS.peu).ru;
+    const rows = runSoil(ru, [...past, ...future], t.crop?.group, t.sow, t.crop?.id);
+    const now = rows.filter(r => r.key < today).pop();
+    const low = rows.filter(r => r.key >= today).reduce((a, b) => b.ratio < a.ratio ? b : a);
+    return { ...t, ru, rows, now, low, stage: rows.find(r => r.key >= today).stage };
+  }).sort((a, b) => a.low.ratio - b.low.ratio);
+  const worst = results[0], { ru, now, low, rows } = worst;
+  const msg = { ko: '⚠ Risque de stress hydrique', warn: 'Vigilance : la réserve passe sous la moitié', ok: '✓ Pas de stress hydrique en vue' }[level(low.ratio)];
+  const verdict = `<div class="${level(low.ratio)}">${msg} <span class="muted">· au plus bas sur 7 jours : ${pct(low.ratio)} (${dayLabel(low.key)})</span></div>`;
+  el.innerHTML = parcels.length
+    ? verdict + '<div class="table-wrap" style="margin-top:6px">' + tableHtml(['Parcelle', 'Hier soir', 'Plus bas (7 j)'], results.map(r =>
+        `<tr><td style="white-space:normal"><strong>${esc(r.name)}</strong><br><span class="muted">${r.crop.label} · ${r.stage}</span></td><td>${r.now.stock.toFixed(0)} / ${r.ru} mm</td><td class="${level(r.low.ratio)}">${pct(r.low.ratio)}</td></tr>`)) + '</div>'
+    : `<div>Fin de journée d'hier : <strong>${now.stock.toFixed(0)} mm sur ${ru} mm</strong> (${pct(now.ratio)})</div>` + verdict;
+  document.getElementById('soil-depth').closest('.row').hidden = parcels.length > 0;
+  badge.textContent = `réserve ${pct(low.ratio)}`;
+  badge.className = 'badge ' + level(low.ratio);
+  state.waterAlerts = low.ratio < SOIL_WARN ? 1 : 0;
+
+  daysEl.innerHTML = (parcels.length ? `<p class="muted">Parcelle la plus basse : ${esc(worst.name)}</p>` : '') +
+    tableHtml(['Jour', 'Pluie', 'ETP', 'Réserve', 'Origine de la pluie'],
+    rows.slice(-(30 + future.length)).reverse().map(r =>
+      `<tr><td>${dayLabel(r.key)}</td><td>${withUnit(r.mm, 'mm')}</td><td>${withUnit(r.et0, 'mm')}</td>` +
+      `<td class="${level(r.ratio)}">${r.stock.toFixed(0)} mm (${pct(r.ratio)})</td><td class="muted">${r.known ? r.from : 'donnée manquante'}</td></tr>`));
+  const count = f => past.filter(x => x.from === f).length;
+  hintEl.textContent = `Estimation, pas une mesure. Calcul sur ${past.length} jours passés en partant d'un sol plein ` +
+    `(pluie : ${count('mon pluviomètre')} j de votre pluviomètre, ${count('stations')} j des stations Météo-France, ${count('modèle')} j d'un modèle). ` +
+    'Vigilance sous la moitié de la réserve, risque sous un tiers. ' +
+    (parcels.length ? 'La consommation suit la culture et son stade estimé (repères généraux, à valider). ' : 'Sans parcelle saisie, ne tient pas compte de la culture ni de son stade. ') +
+    'Ne tient pas compte de l\'irrigation. ' +
+    'En sol argileux, une partie de la pluie peut aussi ruisseler.';
+  updateAgroBadge();
+}
+
 /* ---------- Onglets : Prévisions météo / Alertes agronomiques ---------- */
 const TAB_KEY = 'meteo.tab';
 function setBadge(id, n) {
@@ -767,7 +932,7 @@ function setBadge(id, n) {
 }
 function updateAgroBadge() {
   const parts = { weather: state.agroLines || 0, crops: state.cropAlerts || 0, fungal: state.fungalAlerts || 0 };
-  const n = parts.weather + parts.crops + parts.fungal;
+  const n = parts.weather + parts.crops + parts.fungal + (state.waterAlerts || 0);
   document.getElementById('tab-agro-btn').textContent = n ? `Alertes agronomiques (${n})` : 'Alertes agronomiques';
   if (!state.ok || !state.ok.length) return;
   for (const [k, v] of Object.entries(parts)) {
@@ -776,6 +941,8 @@ function updateAgroBadge() {
     // Ouverture automatique une seule fois (ensuite, le choix de l'utilisateur est respecté)
     if (v && !sec.dataset.seen) { sec.open = true; sec.dataset.seen = '1'; }
   }
+  const water = document.getElementById('sec-water');
+  if (state.waterAlerts && !water.dataset.seen) { water.open = true; water.dataset.seen = '1'; }
   document.getElementById('agro-allclear').textContent = n ? '' : '✓ Aucune alerte sur les 7 prochains jours. Touchez une section pour voir le détail.';
 }
 function showTab(name) {
@@ -923,8 +1090,11 @@ const SOWING_KEY = 'meteo.sowing';
 const GDD_GROUPS = new Set(['cereales', 'mais']);
 const STAGES = {
   cereales: [[0, 'semé'], [150, 'levée'], [400, 'tallage'], [750, 'épi 1 cm (début montaison)'], [1000, 'montaison'], [1500, 'épiaison'], [1650, 'floraison'], [1800, 'remplissage du grain'], [2300, 'maturité']],
-  mais: [[0, 'semé'], [110, 'levée'], [450, 'croissance végétative'], [850, 'floraison'], [1000, 'remplissage du grain'], [1470, 'maturité ensilage (variété précoce)'], [1900, 'maturité du grain']]
+  mais: [[0, 'semé'], [110, 'levée'], [450, 'croissance végétative'], [850, 'floraison'], [1000, 'remplissage du grain'], [1700, 'maturité (récolte)']]
 };
+// Maïs : cumul semis-récolte indiqué par l'agriculteur, 1700 °C.j (précoce) et 2000 °C.j (tardif).
+// Pour le tardif, tous les repères intermédiaires sont étirés dans la même proportion (estimation).
+const lateScale = id => id === 'mais_tardif' ? 2000 / 1700 : 1;
 const stageOf = (group, g) => STAGES[group].filter(s => g >= s[0]).pop()[1];
 function getSowing() {
   try { const v = JSON.parse(storage.get(SOWING_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch { return {}; }
@@ -945,9 +1115,8 @@ function dailyGdd(group, t) {
 }
 const gddCache = new Map();
 // cumul de degrés-jours depuis le semis jusqu'à la fin du jour `key` (0 avant le semis) ; null si les températures manquent
-function gddAt(cropId, group, key) {
-  const sow = getSowing()[cropId];
-  if (!sow || !state.tser || !GDD_GROUPS.has(group)) return null;
+function gddAt(group, sow, key) {
+  if (!sow || !state.tser || !GDD_GROUPS.has(group) || !state.tser.has(sow)) return null;
   if (key < sow) return 0;
   const ck = `${group}|${sow}`;
   let cum = gddCache.get(ck);
@@ -964,17 +1133,17 @@ function gddAt(cropId, group, key) {
   return cum.map.has(key) ? cum.map.get(key) : null;
 }
 // la règle (ou maladie) r est-elle dans sa période de risque ce jour-là pour cette culture ?
-function ruleActiveOn(key, r, cropId, group) {
-  if (r.gdd && getSowing()[cropId]) {
-    const g = gddAt(cropId, group, key);
-    if (g != null) return g >= r.gdd[0] && g <= r.gdd[1];
+function ruleActiveOn(key, r, c) {
+  if (r.gdd && c.sow) {
+    const g = gddAt(c.group, c.sow, key);
+    if (g != null) return g / lateScale(c.id) >= r.gdd[0] && g / lateScale(c.id) <= r.gdd[1];
   }
   return inWindow(key, r);
 }
 
 // Températures depuis le plus ancien semis (archive ERA5 puis prévisions « passées » récentes) pour calculer les degrés-jours
 async function loadTempSeries(loc) {
-  const dates = Object.entries(getSowing()).filter(([id]) => GDD_GROUPS.has(CROPS.find(c => c.id === id)?.group)).map(e => e[1]);
+  const dates = cropInstances().filter(c => GDD_GROUPS.has(c.group) && c.sow).map(c => c.sow);
   if (!loc || !dates.length) { state.tser = null; state.tserKey = null; state.tserError = null; renderCrops(); updateAgroBadge(); return; }
   const start = dates.sort()[0];
   const ck = `${loc.lat},${loc.lon},${start}`;
@@ -997,14 +1166,88 @@ async function loadTempSeries(loc) {
   } catch (err) {
     state.tser = null; state.tserError = err.message;
   }
+  renderSoil();
   renderCrops();
   updateAgroBadge();
+}
+
+/* ---------- Parcelles : nom, culture, date de semis, profondeur de sol ----------
+   Dès qu'une parcelle a une culture, les alertes suivent les parcelles et non plus les cases à cocher. */
+const PARCELS_KEY = 'meteo.parcels';
+function getParcels() {
+  try { const v = JSON.parse(storage.get(PARCELS_KEY) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; }
+}
+const setParcels = list => storage.set(PARCELS_KEY, JSON.stringify(list));
+const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const usedParcels = () => getParcels().filter(p => CROPS.some(c => c.id === p.crop));
+// Cultures à surveiller : une entrée par couple (culture, date de semis)
+function cropInstances() {
+  const parcels = usedParcels();
+  if (!parcels.length) {
+    const sow = getSowing();
+    return selectedCrops().map(c => ({ ...c, sow: GDD_GROUPS.has(c.group) ? (sow[c.id] || '') : '', parcels: [] }));
+  }
+  const map = new Map();
+  for (const p of parcels) {
+    const c = CROPS.find(x => x.id === p.crop);
+    const k = c.id + '|' + (p.sow || '');
+    if (!map.has(k)) map.set(k, { ...c, sow: p.sow || '', parcels: [] });
+    map.get(k).parcels.push(p.name || 'sans nom');
+  }
+  return [...map.values()];
+}
+
+function parcelsChanged() {
+  renderSowingInputs();
+  loadTempSeries(state.loc); // recalcule aussi les alertes
+  renderSoil();
+}
+function renderParcels() {
+  const list = getParcels();
+  document.getElementById('parcels-summary').textContent = list.length ? list.length + ' saisie' + (list.length > 1 ? 's' : '') : 'aucune (ajouter)';
+  const el = document.getElementById('parcels-list');
+  el.innerHTML = list.map((p, i) => `<div class="arow" data-i="${i}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px">` +
+    `<label class="muted">Nom<br><input type="text" data-f="name" value="${esc(p.name || '')}" style="width:100%"></label>` +
+    `<label class="muted">Culture<br><select data-f="crop" style="width:100%"><option value="">— choisir —</option>${CROPS.map(c => `<option value="${c.id}"${c.id === p.crop ? ' selected' : ''}>${c.label}</option>`).join('')}</select></label>` +
+    `<label class="muted">Date de semis<br><input type="date" data-f="sow" min="2020-01-01" value="${esc(p.sow || '')}" style="width:100%"></label>` +
+    `<label class="muted">Profondeur du sol<br><select data-f="depth" style="width:100%">${Object.entries(SOILS).map(([k, v]) => `<option value="${k}"${k === (p.depth || 'peu') ? ' selected' : ''}>${v.label}</option>`).join('')}</select></label>` +
+    `<button type="button" class="secondary" data-del-parcel="${i}">Supprimer</button></div>`).join('');
+}
+function initParcels() {
+  const el = document.getElementById('parcels-list');
+  el.addEventListener('change', e => {
+    const f = e.target.dataset.f;
+    if (!f) return;
+    const list = getParcels();
+    list[Number(e.target.closest('[data-i]').dataset.i)][f] = e.target.value;
+    setParcels(list);
+    parcelsChanged();
+  });
+  el.addEventListener('click', e => {
+    const i = e.target.dataset.delParcel;
+    if (i == null) return;
+    const list = getParcels();
+    if (!confirm(`Supprimer la parcelle « ${list[i].name || 'sans nom'} » ?`)) return;
+    list.splice(Number(i), 1);
+    setParcels(list);
+    renderParcels();
+    parcelsChanged();
+  });
+  document.getElementById('parcel-add').addEventListener('click', () => {
+    const list = getParcels();
+    list.push({ name: 'Parcelle ' + (list.length + 1), crop: '', sow: '', depth: soilDepth() });
+    setParcels(list);
+    renderParcels();
+  });
+  renderParcels();
 }
 
 function renderSowingInputs() {
   const el = document.getElementById('crops-sowing');
   const sow = getSowing();
-  const list = selectedCrops().filter(c => GDD_GROUPS.has(c.group));
+  const byParcel = usedParcels().length > 0; // les parcelles remplacent les cases et les dates par culture
+  document.getElementById('crops-boxes').hidden = byParcel;
+  const list = byParcel ? [] : selectedCrops().filter(c => GDD_GROUPS.has(c.group));
   if (!list.length) { el.innerHTML = ''; return; }
   el.innerHTML = '<div class="muted">Date de semis (facultatif) : les alertes suivent alors le stade estimé de la culture.</div>' +
     '<div style="margin-top:4px;display:grid;grid-template-columns:max-content max-content;gap:6px 10px;align-items:center;justify-content:start">' + list.map(c =>
@@ -1091,13 +1334,21 @@ function renderFungal() {
   state.fungalAlerts = 0;
   const el = document.getElementById('fungal-alerts');
   const rulesEl = document.getElementById('fungal-rules');
-  const ids = new Set(selectedCrops().map(c => c.id));
+  const insts = cropInstances();
+  const ids = new Set(insts.map(c => c.id));
   const label = id => CROPS.find(c => c.id === id).label;
-  const mine = DISEASES.map(d => ({ ...d, mine: d.crops.filter(c => ids.has(c)) })).filter(d => d.mine.length);
+  const allMine = DISEASES.map(d => ({ ...d, mine: d.crops.filter(c => ids.has(c)) })).filter(d => d.mine.length);
+  // Seules les maladies dont la période de risque (ou le stade estimé) tombe dans les 7 prochains jours sont listées
+  const horizon = nextDayKeys();
+  const mine = allMine.map(d => ({ ...d, mine: d.mine.filter(id => insts.some(c => c.id === id && horizon.some(k => ruleActiveOn(k, d, c)))) }))
+    .filter(d => d.mine.length);
+  // sans prévisions chargées, on ne sait pas encore filtrer
+  const hiddenDiseases = horizon.length ? allMine.length - mine.length : 0;
 
   rulesEl.innerHTML = (mine.length ? '<ul style="margin:4px 0 8px;padding-left:20px">' + mine.map(d =>
     `<li><strong>${d.label}</strong> (${d.mine.map(label).join(', ')}) : ${fmtMD(d.from)} → ${fmtMD(d.to)}, ` +
-    `${d.t[0]} à ${d.t[1]} °C <em>(${BASIS_LABEL[d.basis]})</em></li>`).join('') + '</ul>' : '') +
+    `${d.t[0]} à ${d.t[1]} °C <em>(${BASIS_LABEL[d.basis]})</em></li>`).join('') + '</ul>' : horizon.length ? '<p>Aucune maladie à surveiller en ce moment pour vos cultures.</p>' : '') +
+    (hiddenDiseases ? `<p>${hiddenDiseases} maladie${hiddenDiseases > 1 ? 's' : ''} hors période de risque (non affichée${hiddenDiseases > 1 ? 's' : ''}).</p>` : '') +
     '<p>Méthode : pour chaque jour, on compte les heures où l\'humidité atteint 90 % (ou il pleut) alors que la température est dans la plage ' +
     'favorable à la maladie, en moyenne des sources qui fournissent toutes les heures du jour. Niveau moyen à partir de 6 h, élevé à partir de 12 h. ' +
     'C\'est un indicateur de <strong>conditions favorables</strong>, pas un diagnostic : il ne connaît ni le stade de la culture, ni la variété, ' +
@@ -1113,16 +1364,16 @@ function renderFungal() {
   for (const d of mine) {
     const bySig = new Map();
     let any = false;
-    for (const c of d.mine) {
-      const group = CROPS.find(x => x.id === c).group;
-      const keys = nextDayKeys().filter(k => ruleActiveOn(k, d, c, group));
+    for (const inst of insts.filter(x => d.mine.includes(x.id))) {
+      const c = inst.id;
+      const keys = nextDayKeys().filter(k => ruleActiveOn(k, d, inst));
       if (!keys.length) continue;
       any = true;
       const hits = keys.map(k => ({ k, h: fungalHours(k, d.t) })).filter(x => x.h != null && x.h >= FUNGAL_MID);
       if (!hits.length) continue;
       const sig = hits.map(x => x.k).join();
       const e = bySig.get(sig) ?? { hits, crops: [] };
-      e.crops.push(c);
+      if (!e.crops.includes(c)) e.crops.push(c);
       bySig.set(sig, e);
     }
     if (any) active++;
@@ -1141,20 +1392,33 @@ function renderFungal() {
 function renderCrops() {
   state.cropAlerts = 0;
   renderFungal();
-  const crops = selectedCrops();
-  document.getElementById('crops-summary').textContent = crops.length ? crops.map(c => c.label).join(', ') : 'aucune';
+  const crops = cropInstances();
+  const namesOf = list => [...new Set(list.map(c => c.label))].join(', ');
+  document.getElementById('crops-summary').textContent = (crops.length ? namesOf(crops) : 'aucune') +
+    (usedParcels().length ? ' (d\'après vos parcelles)' : ' (modifier)');
   const alertsEl = document.getElementById('crops-alerts');
   const rulesEl = document.getElementById('crops-rules');
 
   const groups = [...new Set(crops.map(c => c.group))];
+  const horizon = nextDayKeys();
+  let hiddenRules = 0;
   rulesEl.innerHTML = groups.map(g => {
-    const names = crops.filter(c => c.group === g).map(c => c.label).join(', ');
-    const items = CROP_RULES.filter(r => r.group === g)
-      .map(r => `<li>${fmtMD(r.from)} → ${fmtMD(r.to)} : ${r.label}${r.kind === 'info' ? ' <em>(information)</em>' : ''}</li>`).join('');
+    const gc = crops.filter(c => c.group === g);
+    const names = namesOf(gc);
+    const all = CROP_RULES.filter(r => r.group === g);
+    const activeFor = r => gc.filter(c => horizon.some(k => ruleActiveOn(k, r, c)));
+    const rules = horizon.length ? all.filter(r => activeFor(r).length) : [];
+    if (horizon.length) hiddenRules += all.length - rules.length;
+    if (!rules.length) return `<div><strong>${names}</strong> : ${horizon.length ? 'aucune période de surveillance en ce moment' : 'en attente des prévisions'}.</div>`;
+    const items = rules.map(r => {
+      const who = namesOf(activeFor(r));
+      const only = who !== names ? ` <em>(${who} seulement)</em>` : '';
+      return `<li>${fmtMD(r.from)} → ${fmtMD(r.to)} : ${r.label}${r.kind === 'info' ? ' <em>(information)</em>' : ''}${only}</li>`;
+    }).join('');
     return `<div><strong>${names}</strong><ul style="margin:4px 0 8px;padding-left:20px">${items}</ul></div>`;
-  }).join('') + (groups.length ? '<p>Source : guide Climadiag Agriculture (Météo-France / Solagro). Seuils à valider avec l\'agriculteur. ' +
+  }).join('') + (groups.length ? '<p>' + (hiddenRules ? `${hiddenRules} règle${hiddenRules > 1 ? 's' : ''} hors période (non affichée${hiddenRules > 1 ? 's' : ''}). ` : '') + 'Source : guide Climadiag Agriculture (Météo-France / Solagro). Seuils à valider avec l\'agriculteur. ' +
     'Le guide ne détaille ni l\'orge, ni l\'avoine, ni le triticale, ni le seigle : ils utilisent les règles « Céréales », comme le blé. ' +
-    'Maïs tardif : règles du maïs. Tournesol et sorgho : une seule règle dans le guide. Vesse : aucune règle dans le guide, règles du pois protéagineux par approximation. ' +
+    'Maïs tardif : mêmes règles que le maïs, avec un cycle plus long (2000 °C.j au lieu de 1700). Tournesol et sorgho : une seule règle dans le guide. Vesse : aucune règle dans le guide, règles du pois protéagineux par approximation. ' +
     'Avec une date de semis (céréales, maïs), la période de chaque règle devient une fenêtre de stade estimé par cumul de degrés-jours (repères provisoires, à caler avec l\'agriculteur).</p>' : '');
 
   if (!state.ok.length) { alertsEl.innerHTML = ''; return; }
@@ -1166,31 +1430,31 @@ function renderCrops() {
     if (vals.length) days.push({ key: k, ...averageValues(vals, dayIdx(k)) });
   }
 
-  const sowing = getSowing();
   const buckets = [];
   for (const c of crops) {
-    const sow = GDD_GROUPS.has(c.group) ? (sowing[c.id] || '') : '';
-    let b = buckets.find(x => x.group === c.group && x.sow === sow);
-    if (!b) buckets.push(b = { group: c.group, sow, crops: [] });
+    const scale = c.sow ? lateScale(c.id) : 1;
+    let b = buckets.find(x => x.group === c.group && x.sow === c.sow && x.scale === scale);
+    if (!b) buckets.push(b = { group: c.group, sow: c.sow, scale, crops: [] });
     b.crops.push(c);
   }
   const todayKey = localDate(new Date());
   let nAlerts = 0;
   alertsEl.innerHTML = buckets.map(b => {
     const g = b.group;
-    const names = b.crops.map(c => c.label).join(', ');
+    const names = namesOf(b.crops);
+    const where = b.crops.flatMap(c => c.parcels);
     const lines = [];
     const infos = [];
     let activeDayRules = 0;
     let stageLine = '';
-    if (b.sow) {
-      const gNow = gddAt(b.crops[0].id, g, todayKey);
+    if (b.sow && GDD_GROUPS.has(g)) {
+      const gNow = gddAt(g, b.sow, todayKey);
       stageLine = gNow != null
-        ? `<div class="muted">Semis du ${fmtDay(b.sow)} · stade estimé : <strong>${stageOf(g, gNow)}</strong> (≈ ${gNow.toFixed(0)} °C.j, repère provisoire)</div>`
+        ? `<div class="muted">Semis du ${fmtDay(b.sow)} · stade estimé : <strong>${stageOf(g, gNow / lateScale(b.crops[0].id))}</strong> (≈ ${gNow.toFixed(0)} °C.j, repère provisoire)</div>`
         : `<div class="muted">Semis du ${fmtDay(b.sow)} : ${state.tserError ? 'températures passées indisponibles' : 'calcul du stade en cours'} ; calendrier utilisé.</div>`;
     }
     for (const r of CROP_RULES.filter(x => x.group === g)) {
-      const inside = days.filter(d => ruleActiveOn(d.key, r, b.crops[0].id, g));
+      const inside = days.filter(d => ruleActiveOn(d.key, r, b.crops[0]));
       if (!inside.length) continue;
       if (r.kind === 'info') {
         infos.push(`<li>${r.label} : ${r.info(inside)}</li>`);
@@ -1206,7 +1470,8 @@ function renderCrops() {
     const infoBlock = infos.length
       ? `<details style="margin-top:4px"><summary class="muted link">Informations (${infos.length})</summary><ul class="muted" style="margin:4px 0;padding-left:20px">${infos.join('')}</ul></details>` : '';
     const title = `<div><strong>${names}</strong>${names === GROUP_LABEL[g] ? '' : ` <span class="muted">(${GROUP_LABEL[g]})</span>`}</div>`;
-    return `<div class="arow">${title}${stageLine}${body}${infoBlock}</div>`;
+    const whereLine = where.length ? `<div class="muted">Parcelles : ${esc(where.join(', '))}</div>` : '';
+    return `<div class="arow">${title}${whereLine}${stageLine}${body}${infoBlock}</div>`;
   }).join('');
   state.cropAlerts = nAlerts;
   updateAgroBadge();
@@ -1308,6 +1573,7 @@ function addRain() {
   document.getElementById('rain-mm').value = '';
   msg.textContent = replaced ? `Relevé du ${fmtDay(date)} remplacé.` : `Relevé du ${fmtDay(date)} ajouté.`;
   renderRainMine();
+  renderSoil();
 }
 
 /* ---------- Pluie des 30 derniers jours : estimation par modèles (indicatif) ----------
@@ -1401,6 +1667,7 @@ async function refresh(loc) {
   render();
   renderRainStations(loc);
   loadTempSeries(loc); // degrés-jours depuis le semis (si une date de semis est saisie)
+  loadSoilSeries(loc); // eau restante dans le sol
   loadPastRain(loc); // indépendant des sources de prévision ; gère ses propres erreurs
 }
 
@@ -1499,6 +1766,7 @@ document.getElementById('rain-mine-list').addEventListener('click', e => {
   setRainLog(log);
   document.getElementById('rain-msg').textContent = `Relevé du ${fmtDay(k)} supprimé.`;
   renderRainMine();
+  renderSoil();
 });
 
 (function init() {
@@ -1509,7 +1777,12 @@ document.getElementById('rain-mine-list').addEventListener('click', e => {
   renderRainMine();
   renderWeightsInfo();
   buildCropBoxes();
+  initParcels();
   renderCrops();
+  const soil = document.getElementById('soil-depth');
+  soil.innerHTML = Object.entries(SOILS).map(([k, v]) => `<option value="${k}">${v.label} : ${v.ru} mm</option>`).join('');
+  soil.value = soilDepth();
+  soil.addEventListener('change', () => { storage.set(SOIL_KEY, soil.value); renderSoil(); });
   showKeyForm(!storage.get(VC_KEY));
   if (storage.get(VC_KEY)) document.getElementById('vc-key').placeholder = 'Nouvelle clé (remplace l\'ancienne)';
   const loc = JSON.parse(storage.get(LOC_KEY) || 'null');
